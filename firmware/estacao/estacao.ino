@@ -524,6 +524,11 @@ void estadoMedir() {
 
 void estadoRegistar() {
   if (cartaoOk) cartaoOk = SD.exists(ficheiroDoMes()) || iniciarCartao();
+  // O evento SD_FALHA tem de seguir com os dados deste ciclo (vai pela rede, porque o cartao falhou)
+  if (!cartaoOk && errosDoCiclo.indexOf("SD_FALHA") < 0) {
+    errosNoCiclo++;
+    errosDoCiclo += String(errosDoCiclo.length() ? ";" : "") + "SD_FALHA";
+  }
   guardarMedicao("TEMP_AR", medicao.temperatura, "C", medicao.temperaturaOk);
   guardarMedicao("HUM_AR", medicao.humidade, "%", medicao.humidadeOk);
   guardarMedicao("PRESS", medicao.pressao, "hPa", medicao.pressaoOk);
@@ -534,8 +539,12 @@ void estadoRegistar() {
   if (bateriaCritica()) Serial.println(F("BATERIA: CRITICA - so registo local"));
   else if (bateriaFraca()) { Serial.println(F("BATERIA: FRACA - intervalo maior")); registarEvento("BAT_FRACA", medicao.bateria, "V"); }
 
-  if (!cartaoOk) assinalarErro("SD_FALHA", ENVIAR);   // Fase 4: envia os dados diretamente se houver rede
-  else mudarEstado(ENVIAR);
+  if (!cartaoOk) {   // Fase 4: envia os dados diretamente se houver rede
+    estadoDepoisDoErro = ENVIAR;
+    mudarEstado(ERRO);
+  } else {
+    mudarEstado(ENVIAR);
+  }
 }
 
 void estadoEnviar() {
