@@ -1,0 +1,5 @@
+# Configuracao da estacao (lida pela estacao em cada envio)
+# intervalo_s: segundos entre medicoes (10 a 3600; 600 = 10 min na estacao real)
+# limiar_geada: temperatura (C) abaixo da qual e enviado o aviso de geada (-10 a 10)
+intervalo_s=20
+limiar_geada=2.0
