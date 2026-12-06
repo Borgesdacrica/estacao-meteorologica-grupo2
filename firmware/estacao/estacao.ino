@@ -68,7 +68,7 @@ const char* REDE = "Wokwi-GUEST";
 const char* PASSWORD = "";
 const char* SERVIDOR = "http://httpbin.org/post";          // servidor de testes (devolve o que recebe)
 const char* SERVIDOR_AVISOS = "http://httpbin.org/post";   // na estacao real: notificacao no telemovel
-const char* URL_CONFIG = "https://raw.githubusercontent.com/Borgesdacrica/estacao-meteorologica-grupo2/main/config/config.txt";
+const char* URL_CONFIG = "https://raw.githubusercontent.com/rodrigocostaborges/estacao-meteorologica-grupo2/main/config/config.txt";
 const char* SERVIDOR_NTP = "pool.ntp.org";
 // Fase 4: desiste ao fim de 15 s. No Wokwi a ligacao pode demorar mais (ver teste 7): 30 s
 const unsigned long LIMITE_LIGACAO_MS = SIMULACAO ? 30000 : 15000;
