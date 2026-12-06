@@ -3,7 +3,7 @@
   Proposito: programa da estacao meteorologica (integracao passo a passo)
   Autores:   Rodrigo Borges, Jose Bras, Joao Segadaes (Grupo 2 - 121C)
   Data:      06/12/2026
-  Versao:    v0.6 - + sono profundo, alimentacao dos sensores, bateria e LED de estado
+  Versao:    v0.7 - + aviso de geada e configuracao remota (intervalo e limiar)
 */
 
 #include <Wire.h>
@@ -14,6 +14,8 @@
 #include <Adafruit_BMP085.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <Preferences.h>
 #include "driver/rtc_io.h"
 
 // ---------- Configuracao ----------
@@ -21,7 +23,9 @@
 // Com SIMULACAO 1 a placa "finge" que dorme (sensores e Wi-Fi desligados, espera pelo relogio).
 // Na estacao real poe-se SIMULACAO 0 e usa-se o sono profundo verdadeiro.
 #define SIMULACAO 1
-const uint32_t INTERVALO_MEDICAO_S = 20;            // 20 s na simulacao (600 s = 10 min na estacao real)
+const uint32_t INTERVALO_PADRAO_S = 20;             // 20 s na simulacao (600 s = 10 min na estacao real)
+const float LIMIAR_GEADA_PADRAO = 2.0;              // C: abaixo disto envia aviso de geada
+const float HISTERESE_GEADA = 1.0;                  // so volta a avisar depois de subir 1 C acima do limiar
 const unsigned long ESPERA_SENSORES_MS = 1000;     // tempo para os sensores arrancarem depois de ligados
 const unsigned long JANELA_VENTO_MS = 10000;       // o vento e medido durante 10 s em cada ciclo
 const unsigned long DEBOUNCE_MS = 50;              // ignora os ressaltos do contacto
@@ -45,6 +49,9 @@ const char* REDE = "Wokwi-GUEST";                      // rede simulada do Wokwi
 const char* PASSWORD = "";
 const char* SERVIDOR = "http://httpbin.org/post";      // servidor de testes (devolve o que recebe)
 const unsigned long LIMITE_LIGACAO_MS = 15000;         // Fase 4: desiste ao fim de 15 s
+const char* SERVIDOR_AVISOS = "http://httpbin.org/post";   // na estacao real: servico de notificacoes no telemovel
+// Configuracao editada no repositorio (ficheiro config/config.txt); a estacao le-a em cada envio
+const char* URL_CONFIG = "https://raw.githubusercontent.com/Borgesdacrica/estacao-meteorologica-grupo2/main/config/config.txt";
 const int PINO_TESTE_REDE = 4;   // so na simulacao: interruptor que imita o router desligado (LOW = sem rede)
 
 // Limites plausiveis (Fase 4, tabela 6.4): fora disto a leitura e invalida
@@ -67,11 +74,16 @@ bool cicloIniciado = false;
 unsigned long sensoresLigadosEm = 0;
 uint32_t inicioCiclo = 0;
 bool aDormir = false;   // so usado em SIMULACAO
+float ultimaTemperatura = NAN;
+Preferences memoria;    // guarda a configuracao na flash (nao se perde ao desligar)
+uint32_t intervaloS = INTERVALO_PADRAO_S;
+float limiarGeada = LIMIAR_GEADA_PADRAO;
 
 // Variaveis na memoria RTC: sobrevivem ao sono profundo (a RAM normal e apagada)
 RTC_DATA_ATTR unsigned long chuvaDuranteSono = 0;   // basculacoes contadas enquanto a placa dormia
 RTC_DATA_ATTR uint32_t proximoCiclo = 0;            // hora (unix) da proxima medicao
 RTC_DATA_ATTR unsigned long ciclosFeitos = 0;
+RTC_DATA_ATTR bool avisoGeadaAtivo = false;         // evita repetir o aviso em todos os ciclos
 bool janelaVentoAberta = false;
 unsigned long inicioJanelaVento = 0;
 
@@ -162,7 +174,9 @@ bool dentroDaGama(float v, float minimo, float maximo) {
 
 void medirTemperaturaHumidade() {
   TempAndHumidity d = sensorTH.getTempAndHumidity();
-  guardarMedicao("TEMP_AR", d.temperature, "C", dentroDaGama(d.temperature, T_MIN_PLAUSIVEL, T_MAX_PLAUSIVEL));
+  bool tValida = dentroDaGama(d.temperature, T_MIN_PLAUSIVEL, T_MAX_PLAUSIVEL);
+  ultimaTemperatura = tValida ? d.temperature : NAN;   // nao se avisa de geada com um valor invalido
+  guardarMedicao("TEMP_AR", d.temperature, "C", tValida);
   guardarMedicao("HUM_AR", d.humidity, "%", dentroDaGama(d.humidity, HR_MIN_PLAUSIVEL, HR_MAX_PLAUSIVEL));
 }
 
@@ -257,8 +271,8 @@ bool ligarWiFi() {
   return WiFi.status() == WL_CONNECTED;
 }
 
-// Envia todos os registos pendentes de uma vez. So os apaga se o servidor devolver
-// a ultima linha enviada (confirmacao de que chegou igual ao que esta no cartao).
+// Envia todos os registos pendentes de uma vez (com o Wi-Fi ja ligado). So os apaga se o servidor
+// devolver a ultima linha enviada (confirmacao de que chegou igual ao que esta no cartao).
 void enviarPendentes() {
   File p = SD.open(FICHEIRO_PENDENTES);
   if (!p) return;
@@ -272,26 +286,109 @@ void enviarPendentes() {
   p.close();
   if (linhas == 0) return;
 
-  if (!ligarWiFi()) {
-    Serial.printf("ENVIO: sem rede - %d registos ficam pendentes\n", linhas);
-    WiFi.disconnect(true);
-    return;
-  }
   HTTPClient http;
   http.begin(SERVIDOR);
   http.addHeader("Content-Type", "text/csv");
   int codigo = http.POST(corpo);
   String resposta = http.getString();
   http.end();
-  WiFi.disconnect(true);   // desliga o Wi-Fi entre ciclos para poupar energia
 
   if (codigo == 200 && resposta.indexOf(ultimaLinha) >= 0) {
     SD.remove(FICHEIRO_PENDENTES);
     Serial.printf("ENVIO: %d registos enviados e confirmados (HTTP 200)\n", linhas);
-    Serial.println("ENVIO: ultima linha no servidor = " + ultimaLinha);
   } else {
     Serial.printf("ENVIO: falhou (HTTP %d) - %d registos ficam pendentes\n", codigo, linhas);
   }
+}
+
+// ---------- Aviso de geada ----------
+// Decide se e preciso avisar: temperatura valida abaixo do limiar e ainda nao avisado
+bool precisaAvisoGeada() {
+  if (isnan(ultimaTemperatura)) return false;
+  if (avisoGeadaAtivo && ultimaTemperatura > limiarGeada + HISTERESE_GEADA) {
+    avisoGeadaAtivo = false;   // a temperatura subiu: o proximo arrefecimento volta a gerar aviso
+    Serial.println(F("GEADA: temperatura recuperou, aviso rearmado"));
+  }
+  return !avisoGeadaAtivo && ultimaTemperatura < limiarGeada;
+}
+
+void enviarAvisoGeada() {
+  String texto = "AVISO_GEADA," + horaISO() + ",TEMP_AR=" + String(ultimaTemperatura, 1) +
+                 "C,limiar=" + String(limiarGeada, 1) + "C";
+  HTTPClient http;
+  http.begin(SERVIDOR_AVISOS);
+  http.addHeader("Content-Type", "text/plain");
+  int codigo = http.POST(texto);
+  http.end();
+  if (codigo == 200) {
+    avisoGeadaAtivo = true;
+    Serial.println("GEADA: aviso enviado -> " + texto);
+  } else {
+    Serial.printf("GEADA: aviso falhou (HTTP %d), tenta no proximo ciclo\n", codigo);
+  }
+}
+
+// ---------- Configuracao ----------
+void carregarConfiguracao() {
+  memoria.begin("estacao", true);
+  intervaloS = memoria.getUInt("intervalo", INTERVALO_PADRAO_S);
+  limiarGeada = memoria.getFloat("limiar", LIMIAR_GEADA_PADRAO);
+  memoria.end();
+  Serial.printf("CONFIG: intervalo %lu s, limiar de geada %.1f C\n", (unsigned long)intervaloS, limiarGeada);
+}
+
+// Le config/config.txt do repositorio (linhas chave=valor). So aceita valores dentro de limites seguros.
+void lerConfiguracaoRemota() {
+  WiFiClientSecure cliente;
+  cliente.setInsecure();   // simulacao: nao verifica o certificado
+  HTTPClient http;
+  http.begin(cliente, String(URL_CONFIG) + "?t=" + String(millis()));
+  int codigo = http.GET();
+  if (codigo != 200) { http.end(); Serial.printf("CONFIG: nao lida (HTTP %d)\n", codigo); return; }
+  String texto = http.getString();
+  http.end();
+
+  uint32_t novoIntervalo = intervaloS;
+  float novoLimiar = limiarGeada;
+  int inicio = 0;
+  while (inicio < (int)texto.length()) {
+    int fim = texto.indexOf('\n', inicio);
+    if (fim < 0) fim = texto.length();
+    String linha = texto.substring(inicio, fim);
+    linha.trim();
+    inicio = fim + 1;
+    if (linha.startsWith("intervalo_s=")) {
+      long v = linha.substring(12).toInt();
+      if (v >= 10 && v <= 3600) novoIntervalo = v;
+    } else if (linha.startsWith("limiar_geada=")) {
+      float v = linha.substring(13).toFloat();
+      if (v >= -10.0 && v <= 10.0) novoLimiar = v;
+    }
+  }
+  if (novoIntervalo != intervaloS || novoLimiar != limiarGeada) {
+    intervaloS = novoIntervalo;
+    limiarGeada = novoLimiar;
+    memoria.begin("estacao", false);
+    memoria.putUInt("intervalo", intervaloS);
+    memoria.putFloat("limiar", limiarGeada);
+    memoria.end();
+    Serial.printf("CONFIG: alterada -> intervalo %lu s, limiar de geada %.1f C\n", (unsigned long)intervaloS, limiarGeada);
+  }
+}
+
+// Liga o Wi-Fi uma vez por ciclo: envia os registos, o aviso (se for preciso) e le a configuracao
+void comunicar() {
+  bool aviso = precisaAvisoGeada();
+  if (!ligarWiFi()) {
+    Serial.println(F("ENVIO: sem rede - registos ficam pendentes"));
+    if (aviso) Serial.println(F("GEADA: sem rede, o aviso sera enviado no proximo ciclo"));
+    WiFi.disconnect(true);
+    return;
+  }
+  enviarPendentes();
+  if (aviso) enviarAvisoGeada();
+  lerConfiguracaoRemota();
+  WiFi.disconnect(true);   // desliga o Wi-Fi entre ciclos para poupar energia
 }
 
 // ---------- Programa principal ----------
@@ -310,8 +407,9 @@ void setup() {
     dormir();
   }
 
-  Serial.println(F("Estacao meteorologica - v0.6"));
+  Serial.println(F("Estacao meteorologica - v0.7"));
   Serial.println(relogioOk ? F("Relogio OK") : F("ERRO: relogio nao encontrado"));
+  carregarConfiguracao();
   ligarSensores();
 
   cartaoOk = iniciarRegisto();
@@ -357,12 +455,12 @@ void loop() {
     fecharJanelaVento();
     medirChuva();
     medirBateria();
-    enviarPendentes();
+    comunicar();
     sinalizarEstado();
     desligarSensores();
     ciclosFeitos++;
     // A proxima medicao conta a partir da hora marcada (e nao de quando acabou), para o ciclo nao atrasar
-    proximoCiclo = (proximoCiclo == 0 ? inicioCiclo : proximoCiclo) + INTERVALO_MEDICAO_S;
+    proximoCiclo = (proximoCiclo == 0 ? inicioCiclo : proximoCiclo) + intervaloS;
     dormir();
   }
 }
