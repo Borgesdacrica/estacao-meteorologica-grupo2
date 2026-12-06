@@ -48,7 +48,8 @@ const char* FICHEIRO_PENDENTES = "/pendentes.csv";   // registos ainda nao envia
 const char* REDE = "Wokwi-GUEST";                      // rede simulada do Wokwi
 const char* PASSWORD = "";
 const char* SERVIDOR = "http://httpbin.org/post";      // servidor de testes (devolve o que recebe)
-const unsigned long LIMITE_LIGACAO_MS = 15000;         // Fase 4: desiste ao fim de 15 s
+// Fase 4: desiste ao fim de 15 s. No Wokwi a ligacao pode demorar mais (ver teste 7): 30 s
+const unsigned long LIMITE_LIGACAO_MS = SIMULACAO ? 30000 : 15000;
 const char* SERVIDOR_AVISOS = "http://httpbin.org/post";   // na estacao real: servico de notificacoes no telemovel
 // Configuracao editada no repositorio (ficheiro config/config.txt); a estacao le-a em cada envio
 const char* URL_CONFIG = "https://raw.githubusercontent.com/Borgesdacrica/estacao-meteorologica-grupo2/main/config/config.txt";
@@ -380,7 +381,7 @@ void lerConfiguracaoRemota() {
 void comunicar() {
   bool aviso = precisaAvisoGeada();
   if (!ligarWiFi()) {
-    Serial.println(F("ENVIO: sem rede - registos ficam pendentes"));
+    Serial.printf("ENVIO: sem rede (estado Wi-Fi %d) - registos ficam pendentes\n", WiFi.status());
     if (aviso) Serial.println(F("GEADA: sem rede, o aviso sera enviado no proximo ciclo"));
     WiFi.disconnect(true);
     return;
