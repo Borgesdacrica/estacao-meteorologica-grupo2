@@ -3,7 +3,7 @@
   Proposito: programa da estacao meteorologica (integracao passo a passo)
   Autores:   Rodrigo Borges, Jose Bras, Joao Segadaes (Grupo 2 - 121C)
   Data:      06/12/2026
-  Versao:    v0.3 - relogio + cartao + temperatura/humidade + pressao (BMP180)
+  Versao:    v0.4 - + pluviometro e anemometro (interrupcoes)
 */
 
 #include <Wire.h>
@@ -14,9 +14,15 @@
 #include <Adafruit_BMP085.h>
 
 // ---------- Configuracao ----------
-const unsigned long INTERVALO_MEDICAO_MS = 10000;  // 10 s na simulacao (10 min na estacao real)
+const unsigned long INTERVALO_MEDICAO_MS = 20000;  // 20 s na simulacao (10 min na estacao real)
+const unsigned long JANELA_VENTO_MS = 10000;       // o vento e medido durante 10 s em cada ciclo
+const unsigned long DEBOUNCE_MS = 50;              // ignora os ressaltos do contacto
+const float MM_POR_BASCULACAO = 0.28;              // pluviometro: 0,28 mm por basculacao
+const float KMH_POR_IMPULSO_S = 2.4;               // anemometro: 1 impulso/s = 2,4 km/h
 const int PINO_SD_CS = 5;
 const int PINO_DHT = 15;
+const int PINO_CHUVA = 27;
+const int PINO_VENTO = 26;
 const char* FICHEIRO_DADOS = "/dados.csv";
 
 // Limites plausiveis (Fase 4, tabela 6.4): fora disto a leitura e invalida
@@ -34,6 +40,49 @@ bool pressaoOk = false;
 bool relogioOk = false;
 bool cartaoOk = false;
 unsigned long ultimoCiclo = 0;
+bool janelaVentoAberta = false;
+unsigned long inicioJanelaVento = 0;
+
+// Contadores alterados dentro das interrupcoes (volatile)
+volatile unsigned long impulsosChuva = 0;
+volatile unsigned long impulsosVento = 0;
+volatile unsigned long ultimaMudancaChuva = 0;
+volatile unsigned long ultimaMudancaVento = 0;
+volatile int nivelAnteriorChuva = HIGH;
+volatile int nivelAnteriorVento = HIGH;
+
+// Conta um impulso quando o contacto fecha depois de ter estado estavel durante DEBOUNCE_MS.
+// Assim os ressaltos ao carregar e ao largar nao contam a dobrar (erro encontrado no teste 3).
+// Se o impulso for tao curto que o pino ja voltou a HIGH quando a interrupcao o le,
+// o nivel lido e igual ao anterior: houve um impulso completo e tambem conta.
+void IRAM_ATTR tratarImpulso(int pino, volatile int &nivelAnterior, volatile unsigned long &ultimaMudanca,
+                             volatile unsigned long &contador) {
+  unsigned long agora = millis();
+  int nivel = digitalRead(pino);
+  bool estavel = agora - ultimaMudanca >= DEBOUNCE_MS;
+  bool fechou = (nivel == LOW && nivelAnterior == HIGH);
+  bool impulsoCurto = (nivel == nivelAnterior && nivel == HIGH);
+  if (estavel && (fechou || impulsoCurto)) contador++;
+  nivelAnterior = nivel;
+  ultimaMudanca = agora;
+}
+
+void IRAM_ATTR interrupcaoChuva() {
+  tratarImpulso(PINO_CHUVA, nivelAnteriorChuva, ultimaMudancaChuva, impulsosChuva);
+}
+
+void IRAM_ATTR interrupcaoVento() {
+  tratarImpulso(PINO_VENTO, nivelAnteriorVento, ultimaMudancaVento, impulsosVento);
+}
+
+// Copia e repoe um contador sem ser interrompido a meio
+unsigned long lerEZerar(volatile unsigned long &contador) {
+  noInterrupts();
+  unsigned long n = contador;
+  contador = 0;
+  interrupts();
+  return n;
+}
 
 // ---------- Relogio ----------
 String horaISO() {
@@ -57,8 +106,8 @@ bool iniciarRegisto() {
 }
 
 // Um valor invalido fica com o campo vazio e estado INV (nao se inventa um valor)
-bool guardarMedicao(const char* grandeza, float valor, const char* unidade, bool valido) {
-  String linha = horaISO() + "," + grandeza + "," + (valido ? String(valor, 1) : String("")) +
+bool guardarMedicao(const char* grandeza, float valor, const char* unidade, bool valido, int casasDecimais = 1) {
+  String linha = horaISO() + "," + grandeza + "," + (valido ? String(valor, casasDecimais) : String("")) +
                  "," + unidade + "," + (valido ? "OK" : "INV");
   Serial.println("REGISTO: " + linha);
   if (!cartaoOk) return false;
@@ -87,11 +136,31 @@ void medirPressao() {
   guardarMedicao("PRESS", p, "hPa", dentroDaGama(p, P_MIN_PLAUSIVEL, P_MAX_PLAUSIVEL));
 }
 
+// O vento e medido numa janela de 10 s sem parar o programa (sem delay)
+void abrirJanelaVento() {
+  lerEZerar(impulsosVento);
+  inicioJanelaVento = millis();
+  janelaVentoAberta = true;
+}
+
+void fecharJanelaVento() {
+  unsigned long n = lerEZerar(impulsosVento);
+  float segundos = (millis() - inicioJanelaVento) / 1000.0;
+  janelaVentoAberta = false;
+  guardarMedicao("VENTO", n / segundos * KMH_POR_IMPULSO_S, "km/h", true);
+}
+
+// Chuva acumulada desde o registo anterior
+void medirChuva() {
+  unsigned long n = lerEZerar(impulsosChuva);
+  guardarMedicao("CHUVA", n * MM_POR_BASCULACAO, "mm", true, 2);   // 2 casas: 0,28 mm por basculacao
+}
+
 // ---------- Programa principal ----------
 void setup() {
   Serial.begin(115200);
   Wire.begin(21, 22);
-  Serial.println(F("Estacao meteorologica - v0.3"));
+  Serial.println(F("Estacao meteorologica - v0.4"));
 
   relogioOk = relogio.begin();
   Serial.println(relogioOk ? F("Relogio OK") : F("ERRO: relogio nao encontrado"));
@@ -103,6 +172,12 @@ void setup() {
 
   pressaoOk = sensorPressao.begin();
   Serial.println(pressaoOk ? F("Sensor de pressao OK") : F("ERRO: sensor de pressao nao encontrado"));
+
+  // Na simulacao usa-se o pull-up interno; na estacao real ha pull-up externo de 10 kOhm (Fase 4)
+  pinMode(PINO_CHUVA, INPUT_PULLUP);
+  pinMode(PINO_VENTO, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(PINO_CHUVA), interrupcaoChuva, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(PINO_VENTO), interrupcaoVento, CHANGE);
 }
 
 void loop() {
@@ -110,5 +185,10 @@ void loop() {
     ultimoCiclo = millis();
     medirTemperaturaHumidade();
     medirPressao();
+    abrirJanelaVento();
+  }
+  if (janelaVentoAberta && millis() - inicioJanelaVento >= JANELA_VENTO_MS) {
+    fecharJanelaVento();
+    medirChuva();
   }
 }
