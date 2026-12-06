@@ -3,24 +3,32 @@
   Proposito: programa da estacao meteorologica (integracao passo a passo)
   Autores:   Rodrigo Borges, Jose Bras, Joao Segadaes (Grupo 2 - 121C)
   Data:      06/12/2026
-  Versao:    v0.1 - relogio + registo no cartao microSD
+  Versao:    v0.2 - relogio + cartao + temperatura e humidade (DHT22)
 */
 
 #include <Wire.h>
 #include <SPI.h>
 #include <SD.h>
 #include "RTClib.h"
+#include "DHTesp.h"
 
 // ---------- Configuracao ----------
 const unsigned long INTERVALO_MEDICAO_MS = 10000;  // 10 s na simulacao (10 min na estacao real)
 const int PINO_SD_CS = 5;
+const int PINO_DHT = 15;
 const char* FICHEIRO_DADOS = "/dados.csv";
 
+// Limites plausiveis (Fase 4, tabela 6.4): fora disto a leitura e invalida
+const float T_MIN_PLAUSIVEL = -20.0;
+const float T_MAX_PLAUSIVEL = 60.0;
+const float HR_MIN_PLAUSIVEL = 0.0;
+const float HR_MAX_PLAUSIVEL = 100.0;
+
 RTC_DS1307 relogio;
+DHTesp sensorTH;
 bool relogioOk = false;
 bool cartaoOk = false;
 unsigned long ultimoCiclo = 0;
-unsigned long numeroCiclo = 0;
 
 // ---------- Relogio ----------
 String horaISO() {
@@ -43,47 +51,48 @@ bool iniciarRegisto() {
   return true;
 }
 
-bool guardarMedicao(String grandeza, float valor, String unidade, String estado) {
+// Um valor invalido fica com o campo vazio e estado INV (nao se inventa um valor)
+bool guardarMedicao(const char* grandeza, float valor, const char* unidade, bool valido) {
+  String linha = horaISO() + "," + grandeza + "," + (valido ? String(valor, 1) : String("")) +
+                 "," + unidade + "," + (valido ? "OK" : "INV");
+  Serial.println("REGISTO: " + linha);
   if (!cartaoOk) return false;
   File f = SD.open(FICHEIRO_DADOS, FILE_APPEND);
   if (!f) return false;
-  String linha = horaISO() + "," + grandeza + "," + String(valor, 1) + "," + unidade + "," + estado;
   f.println(linha);
   f.close();
-  Serial.println("REGISTO: " + linha);
   return true;
 }
 
-int contarRegistos() {
-  File f = SD.open(FICHEIRO_DADOS);
-  if (!f) return -1;
-  int linhas = 0;
-  while (f.available()) {
-    if (f.read() == '\n') linhas++;
-  }
-  f.close();
-  return linhas - 1;   // nao conta o cabecalho
+// ---------- Sensores ----------
+bool dentroDaGama(float v, float minimo, float maximo) {
+  return !isnan(v) && v >= minimo && v <= maximo;
+}
+
+void medirTemperaturaHumidade() {
+  TempAndHumidity d = sensorTH.getTempAndHumidity();
+  guardarMedicao("TEMP_AR", d.temperature, "C", dentroDaGama(d.temperature, T_MIN_PLAUSIVEL, T_MAX_PLAUSIVEL));
+  guardarMedicao("HUM_AR", d.humidity, "%", dentroDaGama(d.humidity, HR_MIN_PLAUSIVEL, HR_MAX_PLAUSIVEL));
 }
 
 // ---------- Programa principal ----------
 void setup() {
   Serial.begin(115200);
   Wire.begin(21, 22);
-  Serial.println("Estacao meteorologica - v0.1");
+  Serial.println(F("Estacao meteorologica - v0.2"));
 
   relogioOk = relogio.begin();
-  Serial.println(relogioOk ? "Relogio OK" : "ERRO: relogio nao encontrado");
+  Serial.println(relogioOk ? F("Relogio OK") : F("ERRO: relogio nao encontrado"));
 
   cartaoOk = iniciarRegisto();
-  Serial.println(cartaoOk ? "Cartao OK" : "ERRO: cartao nao encontrado");
+  Serial.println(cartaoOk ? F("Cartao OK") : F("ERRO: cartao nao encontrado"));
+
+  sensorTH.setup(PINO_DHT, DHTesp::DHT22);
 }
 
 void loop() {
   if (millis() - ultimoCiclo >= INTERVALO_MEDICAO_MS) {
     ultimoCiclo = millis();
-    numeroCiclo++;
-    guardarMedicao("CICLO", numeroCiclo, "n", "OK");
-    Serial.print("Registos no ficheiro: ");
-    Serial.println(contarRegistos());
+    medirTemperaturaHumidade();
   }
 }
