@@ -3,7 +3,7 @@
   Proposito: programa da estacao meteorologica (integracao passo a passo)
   Autores:   Rodrigo Borges, Jose Bras, Joao Segadaes (Grupo 2 - 121C)
   Data:      06/12/2026
-  Versao:    v0.4 - + pluviometro e anemometro (interrupcoes)
+  Versao:    v0.5 - + envio por Wi-Fi com registos pendentes
 */
 
 #include <Wire.h>
@@ -12,6 +12,8 @@
 #include "RTClib.h"
 #include "DHTesp.h"
 #include <Adafruit_BMP085.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
 
 // ---------- Configuracao ----------
 const unsigned long INTERVALO_MEDICAO_MS = 20000;  // 20 s na simulacao (10 min na estacao real)
@@ -24,6 +26,14 @@ const int PINO_DHT = 15;
 const int PINO_CHUVA = 27;
 const int PINO_VENTO = 26;
 const char* FICHEIRO_DADOS = "/dados.csv";
+const char* FICHEIRO_PENDENTES = "/pendentes.csv";   // registos ainda nao enviados
+
+// Comunicacao
+const char* REDE = "Wokwi-GUEST";                      // rede simulada do Wokwi
+const char* PASSWORD = "";
+const char* SERVIDOR = "http://httpbin.org/post";      // servidor de testes (devolve o que recebe)
+const unsigned long LIMITE_LIGACAO_MS = 15000;         // Fase 4: desiste ao fim de 15 s
+const int PINO_TESTE_REDE = 4;   // so na simulacao: interruptor que imita o router desligado (LOW = sem rede)
 
 // Limites plausiveis (Fase 4, tabela 6.4): fora disto a leitura e invalida
 const float T_MIN_PLAUSIVEL = -20.0;
@@ -39,6 +49,7 @@ Adafruit_BMP085 sensorPressao;
 bool pressaoOk = false;
 bool relogioOk = false;
 bool cartaoOk = false;
+String ultimaLinha = "";
 unsigned long ultimoCiclo = 0;
 bool janelaVentoAberta = false;
 unsigned long inicioJanelaVento = 0;
@@ -115,6 +126,10 @@ bool guardarMedicao(const char* grandeza, float valor, const char* unidade, bool
   if (!f) return false;
   f.println(linha);
   f.close();
+  // A mesma linha fica na lista de pendentes ate o servidor confirmar que a recebeu
+  File p = SD.open(FICHEIRO_PENDENTES, FILE_APPEND);
+  if (p) { p.println(linha); p.close(); }
+  ultimaLinha = linha;
   return true;
 }
 
@@ -156,11 +171,58 @@ void medirChuva() {
   guardarMedicao("CHUVA", n * MM_POR_BASCULACAO, "mm", true, 2);   // 2 casas: 0,28 mm por basculacao
 }
 
+// ---------- Comunicacao ----------
+bool ligarWiFi() {
+  if (digitalRead(PINO_TESTE_REDE) == LOW) return false;   // simulacao: router desligado
+  unsigned long inicio = millis();
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(REDE, PASSWORD, 6);
+  while (WiFi.status() != WL_CONNECTED && millis() - inicio < LIMITE_LIGACAO_MS) delay(100);
+  return WiFi.status() == WL_CONNECTED;
+}
+
+// Envia todos os registos pendentes de uma vez. So os apaga se o servidor devolver
+// a ultima linha enviada (confirmacao de que chegou igual ao que esta no cartao).
+void enviarPendentes() {
+  File p = SD.open(FICHEIRO_PENDENTES);
+  if (!p) return;
+  String corpo = "";
+  int linhas = 0;
+  while (p.available()) {
+    String l = p.readStringUntil('\n');
+    l.trim();
+    if (l.length() > 0) { corpo += l + "\n"; linhas++; }
+  }
+  p.close();
+  if (linhas == 0) return;
+
+  if (!ligarWiFi()) {
+    Serial.printf("ENVIO: sem rede - %d registos ficam pendentes\n", linhas);
+    WiFi.disconnect(true);
+    return;
+  }
+  HTTPClient http;
+  http.begin(SERVIDOR);
+  http.addHeader("Content-Type", "text/csv");
+  int codigo = http.POST(corpo);
+  String resposta = http.getString();
+  http.end();
+  WiFi.disconnect(true);   // desliga o Wi-Fi entre ciclos para poupar energia
+
+  if (codigo == 200 && resposta.indexOf(ultimaLinha) >= 0) {
+    SD.remove(FICHEIRO_PENDENTES);
+    Serial.printf("ENVIO: %d registos enviados e confirmados (HTTP 200)\n", linhas);
+    Serial.println("ENVIO: ultima linha no servidor = " + ultimaLinha);
+  } else {
+    Serial.printf("ENVIO: falhou (HTTP %d) - %d registos ficam pendentes\n", codigo, linhas);
+  }
+}
+
 // ---------- Programa principal ----------
 void setup() {
   Serial.begin(115200);
   Wire.begin(21, 22);
-  Serial.println(F("Estacao meteorologica - v0.4"));
+  Serial.println(F("Estacao meteorologica - v0.5"));
 
   relogioOk = relogio.begin();
   Serial.println(relogioOk ? F("Relogio OK") : F("ERRO: relogio nao encontrado"));
@@ -178,6 +240,8 @@ void setup() {
   pinMode(PINO_VENTO, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(PINO_CHUVA), interrupcaoChuva, CHANGE);
   attachInterrupt(digitalPinToInterrupt(PINO_VENTO), interrupcaoVento, CHANGE);
+
+  pinMode(PINO_TESTE_REDE, INPUT_PULLUP);
 }
 
 void loop() {
@@ -190,5 +254,6 @@ void loop() {
   if (janelaVentoAberta && millis() - inicioJanelaVento >= JANELA_VENTO_MS) {
     fecharJanelaVento();
     medirChuva();
+    enviarPendentes();
   }
 }
