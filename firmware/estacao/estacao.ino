@@ -3,7 +3,7 @@
   Proposito: programa da estacao meteorologica (integracao passo a passo)
   Autores:   Rodrigo Borges, Jose Bras, Joao Segadaes (Grupo 2 - 121C)
   Data:      06/12/2026
-  Versao:    v0.5 - + envio por Wi-Fi com registos pendentes
+  Versao:    v0.6 - + sono profundo, alimentacao dos sensores, bateria e LED de estado
 */
 
 #include <Wire.h>
@@ -14,9 +14,15 @@
 #include <Adafruit_BMP085.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
+#include "driver/rtc_io.h"
 
 // ---------- Configuracao ----------
-const unsigned long INTERVALO_MEDICAO_MS = 20000;  // 20 s na simulacao (10 min na estacao real)
+// O Wokwi nao simula o sono profundo: reinicia a placa logo (TG1WDT_SYS_RESET) e apaga a memoria RTC.
+// Com SIMULACAO 1 a placa "finge" que dorme (sensores e Wi-Fi desligados, espera pelo relogio).
+// Na estacao real poe-se SIMULACAO 0 e usa-se o sono profundo verdadeiro.
+#define SIMULACAO 1
+const uint32_t INTERVALO_MEDICAO_S = 20;            // 20 s na simulacao (600 s = 10 min na estacao real)
+const unsigned long ESPERA_SENSORES_MS = 1000;     // tempo para os sensores arrancarem depois de ligados
 const unsigned long JANELA_VENTO_MS = 10000;       // o vento e medido durante 10 s em cada ciclo
 const unsigned long DEBOUNCE_MS = 50;              // ignora os ressaltos do contacto
 const float MM_POR_BASCULACAO = 0.28;              // pluviometro: 0,28 mm por basculacao
@@ -25,6 +31,12 @@ const int PINO_SD_CS = 5;
 const int PINO_DHT = 15;
 const int PINO_CHUVA = 27;
 const int PINO_VENTO = 26;
+const int PINO_LED = 2;          // LED de estado
+const int PINO_SENSORES = 32;    // porta do MOSFET P: LOW = sensores e cartao ligados
+const int PINO_BATERIA = 35;     // divisor 100k/220k (potenciometro na simulacao)
+const float FATOR_DIVISOR = 1.45;       // (100k + 220k) / 220k
+const float BAT_FRACA_V = 3.4;
+const float BAT_CRITICA_V = 3.2;
 const char* FICHEIRO_DADOS = "/dados.csv";
 const char* FICHEIRO_PENDENTES = "/pendentes.csv";   // registos ainda nao enviados
 
@@ -50,7 +62,16 @@ bool pressaoOk = false;
 bool relogioOk = false;
 bool cartaoOk = false;
 String ultimaLinha = "";
-unsigned long ultimoCiclo = 0;
+int errosNoCiclo = 0;
+bool cicloIniciado = false;
+unsigned long sensoresLigadosEm = 0;
+uint32_t inicioCiclo = 0;
+bool aDormir = false;   // so usado em SIMULACAO
+
+// Variaveis na memoria RTC: sobrevivem ao sono profundo (a RAM normal e apagada)
+RTC_DATA_ATTR unsigned long chuvaDuranteSono = 0;   // basculacoes contadas enquanto a placa dormia
+RTC_DATA_ATTR uint32_t proximoCiclo = 0;            // hora (unix) da proxima medicao
+RTC_DATA_ATTR unsigned long ciclosFeitos = 0;
 bool janelaVentoAberta = false;
 unsigned long inicioJanelaVento = 0;
 
@@ -121,9 +142,10 @@ bool guardarMedicao(const char* grandeza, float valor, const char* unidade, bool
   String linha = horaISO() + "," + grandeza + "," + (valido ? String(valor, casasDecimais) : String("")) +
                  "," + unidade + "," + (valido ? "OK" : "INV");
   Serial.println("REGISTO: " + linha);
-  if (!cartaoOk) return false;
+  if (!valido) errosNoCiclo++;
+  if (!cartaoOk) { errosNoCiclo++; return false; }
   File f = SD.open(FICHEIRO_DADOS, FILE_APPEND);
-  if (!f) return false;
+  if (!f) { errosNoCiclo++; return false; }
   f.println(linha);
   f.close();
   // A mesma linha fica na lista de pendentes ate o servidor confirmar que a recebeu
@@ -165,10 +187,64 @@ void fecharJanelaVento() {
   guardarMedicao("VENTO", n / segundos * KMH_POR_IMPULSO_S, "km/h", true);
 }
 
-// Chuva acumulada desde o registo anterior
+// Chuva acumulada desde o registo anterior (acordado + durante o sono)
 void medirChuva() {
-  unsigned long n = lerEZerar(impulsosChuva);
+  unsigned long n = lerEZerar(impulsosChuva) + chuvaDuranteSono;
+  chuvaDuranteSono = 0;
   guardarMedicao("CHUVA", n * MM_POR_BASCULACAO, "mm", true, 2);   // 2 casas: 0,28 mm por basculacao
+}
+
+// ---------- Energia ----------
+void ligarSensores() {
+  pinMode(PINO_SENSORES, OUTPUT);
+  digitalWrite(PINO_SENSORES, LOW);    // MOSFET P conduz: sensores e cartao ligados
+  sensoresLigadosEm = millis();
+}
+
+void desligarSensores() {
+  digitalWrite(PINO_SENSORES, HIGH);   // corta a alimentacao para poupar energia
+}
+
+void medirBateria() {
+  float v = analogReadMilliVolts(PINO_BATERIA) / 1000.0 * FATOR_DIVISOR;
+  guardarMedicao("BAT", v, "V", v > 0.5 && v < 5.0, 2);
+  if (v < BAT_CRITICA_V) Serial.println(F("BATERIA: CRITICA"));
+  else if (v < BAT_FRACA_V) Serial.println(F("BATERIA: FRACA"));
+}
+
+// Espera que o contacto do pluviometro abra (com limite), para nao acordar logo outra vez
+void esperarContactoAbrir() {
+  unsigned long inicio = millis();
+  while (digitalRead(PINO_CHUVA) == LOW && millis() - inicio < 2000) delay(5);
+  delay(DEBOUNCE_MS);
+}
+
+// Sono profundo ate a proxima medicao. Acorda mais cedo se o pluviometro bascular.
+void dormir() {
+  uint32_t agora = relogio.now().unixtime();
+  if (proximoCiclo <= agora) proximoCiclo = agora + 1;
+  uint32_t segundos = proximoCiclo - agora;
+  Serial.printf("SONO: a dormir %lu s (ciclos feitos: %lu)\n", (unsigned long)segundos, ciclosFeitos);
+  Serial.flush();
+#if SIMULACAO
+  aDormir = true;     // a chuva continua a ser contada pela interrupcao, como no estado CONTAR_CHUVA
+  return;
+#endif
+  esp_sleep_enable_timer_wakeup((uint64_t)segundos * 1000000ULL);
+  rtc_gpio_pullup_en(GPIO_NUM_27);                    // na estacao real ha pull-up externo de 10 kOhm
+  esp_sleep_enable_ext0_wakeup(GPIO_NUM_27, 0);       // acorda quando o contacto fecha (LOW)
+  esp_deep_sleep_start();
+}
+
+// ---------- Interface ----------
+// 1 piscar = ciclo normal; 3 piscares = houve erro (Fase 4)
+void sinalizarEstado() {
+  pinMode(PINO_LED, OUTPUT);
+  int vezes = errosNoCiclo == 0 ? 1 : 3;
+  for (int i = 0; i < vezes; i++) {
+    digitalWrite(PINO_LED, HIGH); delay(100);
+    digitalWrite(PINO_LED, LOW);  delay(100);
+  }
 }
 
 // ---------- Comunicacao ----------
@@ -222,10 +298,21 @@ void enviarPendentes() {
 void setup() {
   Serial.begin(115200);
   Wire.begin(21, 22);
-  Serial.println(F("Estacao meteorologica - v0.5"));
-
   relogioOk = relogio.begin();
+  rtc_gpio_deinit(GPIO_NUM_27);        // devolve o pino ao uso normal depois do sono
+  pinMode(PINO_CHUVA, INPUT_PULLUP);
+
+  // Acordou por uma basculacao do pluviometro: conta-a e volta a dormir (estado CONTAR_CHUVA)
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
+    chuvaDuranteSono++;
+    Serial.printf("CHUVA: basculacao contada durante o sono (%lu ate agora)\n", chuvaDuranteSono);
+    esperarContactoAbrir();
+    dormir();
+  }
+
+  Serial.println(F("Estacao meteorologica - v0.6"));
   Serial.println(relogioOk ? F("Relogio OK") : F("ERRO: relogio nao encontrado"));
+  ligarSensores();
 
   cartaoOk = iniciarRegisto();
   Serial.println(cartaoOk ? F("Cartao OK") : F("ERRO: cartao nao encontrado"));
@@ -244,9 +331,24 @@ void setup() {
   pinMode(PINO_TESTE_REDE, INPUT_PULLUP);
 }
 
+// So na simulacao: "acorda" quando o relogio chega a hora da proxima medicao
+void acordarSimulado() {
+  aDormir = false;
+  errosNoCiclo = 0;
+  cicloIniciado = false;
+  Serial.println(F("SONO: acordou pelo temporizador"));
+  ligarSensores();
+}
+
+// Cada vez que acorda pelo temporizador faz um ciclo completo e volta a dormir
 void loop() {
-  if (millis() - ultimoCiclo >= INTERVALO_MEDICAO_MS) {
-    ultimoCiclo = millis();
+  if (aDormir) {
+    if (relogio.now().unixtime() >= proximoCiclo) acordarSimulado();
+    else return;
+  }
+  if (!cicloIniciado && millis() - sensoresLigadosEm >= ESPERA_SENSORES_MS) {
+    cicloIniciado = true;
+    inicioCiclo = relogio.now().unixtime();
     medirTemperaturaHumidade();
     medirPressao();
     abrirJanelaVento();
@@ -254,6 +356,13 @@ void loop() {
   if (janelaVentoAberta && millis() - inicioJanelaVento >= JANELA_VENTO_MS) {
     fecharJanelaVento();
     medirChuva();
+    medirBateria();
     enviarPendentes();
+    sinalizarEstado();
+    desligarSensores();
+    ciclosFeitos++;
+    // A proxima medicao conta a partir da hora marcada (e nao de quando acabou), para o ciclo nao atrasar
+    proximoCiclo = (proximoCiclo == 0 ? inicioCiclo : proximoCiclo) + INTERVALO_MEDICAO_S;
+    dormir();
   }
 }
